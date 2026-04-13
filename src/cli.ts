@@ -192,7 +192,6 @@ export function parseArgs(): CommandOptions {
     options.sessionStorePath = process.env.MS365_MCP_SESSION_STORE_PATH;
   }
 
-  // --managed-session implies --http
   if (options.managedSession && !options.http) {
     options.http = true;
   }

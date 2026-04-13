@@ -105,9 +105,6 @@ export class ManagedSessionManager {
     }
   }
 
-  /**
-   * Save the current session to disk with restricted permissions.
-   */
   private async saveSession(): Promise<void> {
     try {
       const session: StoredSession = {
@@ -126,9 +123,7 @@ export class ManagedSessionManager {
     }
   }
 
-  /**
-   * Clear the stored session from disk and reset state.
-   */
+
   async clearSession(): Promise<void> {
     this.stopRefreshLoop();
     this.accessToken = null;
@@ -158,23 +153,17 @@ export class ManagedSessionManager {
     return this.refreshToken;
   }
 
-  /**
-   * Build the Microsoft authorization URL for the initial login.
-   * Uses PKCE (S256) and a random state parameter for CSRF protection.
-   */
   buildAuthorizationUrl(): string {
     const tenantId = this.secrets.tenantId || 'common';
     const clientId = this.secrets.clientId;
     const cloudEndpoints = getCloudEndpoints(this.secrets.cloudType);
 
-    // Generate PKCE pair
     this.pendingCodeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto
       .createHash('sha256')
       .update(this.pendingCodeVerifier)
       .digest('base64url');
 
-    // Generate CSRF state
     this.pendingState = crypto.randomBytes(16).toString('base64url');
 
     const params = new URLSearchParams({
@@ -272,9 +261,6 @@ export class ManagedSessionManager {
     logger.info('Managed session: refresh loop started (checking every 60s)');
   }
 
-  /**
-   * Stop the background refresh loop.
-   */
   stopRefreshLoop(): void {
     if (this.refreshInterval) {
       clearInterval(this.refreshInterval);
