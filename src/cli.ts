@@ -64,6 +64,18 @@ program
   .option(
     '--base-url <url>',
     'Public base URL for OAuth metadata when running behind a reverse proxy (e.g. https://mcp.example.com)'
+  )
+  .option(
+    '--managed-session',
+    'Enable managed session mode: server handles OAuth login and token refresh (implies --http)'
+  )
+  .option(
+    '--redirect-uri <url>',
+    'OAuth redirect URI for managed session callback (default: http://localhost:{port}/callback)'
+  )
+  .option(
+    '--session-store-path <path>',
+    'File path for managed session token storage (default: .managed-session.json next to package)'
   );
 
 export interface CommandOptions {
@@ -90,6 +102,9 @@ export interface CommandOptions {
   dynamicRegistration?: boolean;
   authBrowser?: boolean;
   baseUrl?: string;
+  managedSession?: boolean;
+  redirectUri?: string;
+  sessionStorePath?: string;
 
   [key: string]: unknown;
 }
@@ -161,6 +176,25 @@ export function parseArgs(): CommandOptions {
   // Handle cloud type - CLI option takes precedence over environment variable
   if (options.cloud) {
     process.env.MS365_MCP_CLOUD_TYPE = options.cloud;
+  }
+
+  // Managed session mode
+  if (
+    process.env.MS365_MCP_MANAGED_SESSION === 'true' ||
+    process.env.MS365_MCP_MANAGED_SESSION === '1'
+  ) {
+    options.managedSession = true;
+  }
+  if (process.env.MS365_MCP_REDIRECT_URI) {
+    options.redirectUri = process.env.MS365_MCP_REDIRECT_URI;
+  }
+  if (process.env.MS365_MCP_SESSION_STORE_PATH) {
+    options.sessionStorePath = process.env.MS365_MCP_SESSION_STORE_PATH;
+  }
+
+  // --managed-session implies --http
+  if (options.managedSession && !options.http) {
+    options.http = true;
   }
 
   return options;

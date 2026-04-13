@@ -140,6 +140,7 @@ dist
 # Token cache files
 .token-cache.json
 .selected-account.json
+.managed-session.json
 
 openapi
 

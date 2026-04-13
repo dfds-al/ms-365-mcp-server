@@ -19,6 +19,7 @@ import { getSecrets, type AppSecrets } from './secrets.js';
 import { getCloudEndpoints } from './cloud-config.js';
 import { requestContext } from './request-context.js';
 import crypto from 'node:crypto';
+import { ManagedSessionManager } from './managed-session.js';
 
 /**
  * Parse HTTP option into host and port components.
@@ -55,6 +56,8 @@ class MicrosoftGraphServer {
   private version: string = '0.0.0';
   private multiAccount: boolean = false;
   private accountNames: string[] = [];
+
+  private managedSession: ManagedSessionManager | null = null;
 
   // Two-leg PKCE: stores client's code_challenge and server's code_verifier, keyed by OAuth state
   private pkceStore: Map<
@@ -132,6 +135,26 @@ class MicrosoftGraphServer {
     const outputFormat = this.options.toon ? 'toon' : 'json';
     this.graphClient = new GraphClient(this.authManager, this.secrets, outputFormat);
 
+    if (this.options.managedSession) {
+      const { port } = parseHttpOption(this.options.http!);
+      const defaultRedirectUri = `http://localhost:${port}/callback`;
+      const scopes = buildScopesFromEndpoints(this.options.orgMode, this.options.enabledTools);
+
+      this.managedSession = new ManagedSessionManager({
+        secrets: this.secrets,
+        redirectUri: this.options.redirectUri || defaultRedirectUri,
+        sessionStorePath: this.options.sessionStorePath,
+        scopes,
+      });
+
+      const restored = await this.managedSession.loadSession();
+      if (restored) {
+        logger.info('Managed session: restored existing session from disk');
+      } else {
+        logger.info('Managed session: no valid session found, visit /setup to authenticate');
+      }
+    }
+
     if (!this.options.http) {
       this.server = this.createMcpServer();
     }
@@ -187,7 +210,81 @@ class MicrosoftGraphServer {
         next();
       });
 
+      // Managed session routes (one-time login + server-managed tokens)
+      if (this.managedSession) {
+        const managedSession = this.managedSession;
+
+        app.get('/setup', (req, res) => {
+          if (managedSession.getState() === 'authenticated') {
+            res.send(
+              '<h1>Already authenticated</h1><p>The managed session is active. <a href="/setup/status">View status</a></p>'
+            );
+            return;
+          }
+          const authUrl = managedSession.buildAuthorizationUrl();
+          res.redirect(authUrl);
+        });
+
+        app.get('/setup/status', (req, res) => {
+          const state = managedSession.getState();
+          res.json({
+            state,
+            message:
+              state === 'authenticated'
+                ? 'Session is active'
+                : 'Authentication required. Visit /setup.',
+          });
+        });
+
+        app.get('/callback', async (req, res) => {
+          const code = req.query.code as string;
+          const state = req.query.state as string;
+          const error = req.query.error as string;
+
+          if (error) {
+            const description = req.query.error_description || error;
+            res
+              .status(400)
+              .send(
+                `<h1>Authentication failed</h1><p>${description}</p><p><a href="/setup">Try again</a></p>`
+              );
+            return;
+          }
+
+          if (!code) {
+            res
+              .status(400)
+              .send(
+                '<h1>Missing authorization code</h1><p><a href="/setup">Try again</a></p>'
+              );
+            return;
+          }
+
+          try {
+            await managedSession.handleCallback(code, state);
+            res.send(
+              '<h1>Authentication successful!</h1><p>The server is now authenticated. You can close this window.</p>'
+            );
+          } catch (err) {
+            logger.error(`Managed session callback error: ${(err as Error).message}`);
+            res
+              .status(500)
+              .send(
+                `<h1>Authentication failed</h1><p>${(err as Error).message}</p><p><a href="/setup">Try again</a></p>`
+              );
+          }
+        });
+
+        app.post('/setup/logout', async (req, res) => {
+          await managedSession.clearSession();
+          res.json({ message: 'Managed session cleared. Visit /setup to re-authenticate.' });
+        });
+      }
+
       const oauthProvider = new MicrosoftOAuthProvider(this.authManager, this.secrets!);
+
+      // OAuth proxy routes (client-managed token flow) — skipped in managed session mode
+      if (!this.managedSession) {
 
       // OAuth Authorization Server Discovery
       app.get('/.well-known/oauth-authorization-server', async (req, res) => {
@@ -464,11 +561,18 @@ class MicrosoftGraphServer {
         })
       );
 
-      // Microsoft Graph MCP endpoints with bearer token auth
+      } // end if (!this.managedSession)
+
+      // Select middleware: managed session injects its own token; otherwise require bearer header
+      const mcpAuthMiddleware = this.managedSession
+        ? this.managedSession.middleware()
+        : microsoftBearerTokenAuthMiddleware;
+
+      // Microsoft Graph MCP endpoints
       // Handle both GET and POST methods as required by MCP Streamable HTTP specification
       app.get(
         '/mcp',
-        microsoftBearerTokenAuthMiddleware,
+        mcpAuthMiddleware,
         async (
           req: Request & { microsoftAuth?: { accessToken: string; refreshToken: string } },
           res: Response
@@ -518,7 +622,7 @@ class MicrosoftGraphServer {
 
       app.post(
         '/mcp',
-        microsoftBearerTokenAuthMiddleware,
+        mcpAuthMiddleware,
         async (
           req: Request & { microsoftAuth?: { accessToken: string; refreshToken: string } },
           res: Response
@@ -568,27 +672,52 @@ class MicrosoftGraphServer {
 
       // Health check endpoint
       app.get('/', (req, res) => {
+        if (this.managedSession) {
+          const state = this.managedSession.getState();
+          res.json({
+            status: 'running',
+            mode: 'managed-session',
+            authenticated: state === 'authenticated',
+            setup_url: state !== 'authenticated' ? '/setup' : undefined,
+          });
+          return;
+        }
         res.send('Microsoft 365 MCP Server is running');
       });
+
+      const logStartup = (displayHost: string) => {
+        logger.info(`  - MCP endpoint: http://${displayHost}:${port}/mcp`);
+        if (this.managedSession) {
+          logger.info(`  - Setup URL: http://${displayHost}:${port}/setup`);
+          logger.info(
+            `  - Callback URL: ${this.options.redirectUri || `http://localhost:${port}/callback`}`
+          );
+          logger.info(`  - Session state: ${this.managedSession.getState()}`);
+        } else {
+          logger.info(`  - OAuth endpoints: http://${displayHost}:${port}/auth/*`);
+          logger.info(
+            `  - OAuth discovery: http://${displayHost}:${port}/.well-known/oauth-authorization-server`
+          );
+        }
+      };
 
       if (host) {
         app.listen(port, host, () => {
           logger.info(`Server listening on ${host}:${port}`);
-          logger.info(`  - MCP endpoint: http://${host}:${port}/mcp`);
-          logger.info(`  - OAuth endpoints: http://${host}:${port}/auth/*`);
-          logger.info(
-            `  - OAuth discovery: http://${host}:${port}/.well-known/oauth-authorization-server`
-          );
+          logStartup(host);
         });
       } else {
         app.listen(port, () => {
           logger.info(`Server listening on all interfaces (0.0.0.0:${port})`);
-          logger.info(`  - MCP endpoint: http://localhost:${port}/mcp`);
-          logger.info(`  - OAuth endpoints: http://localhost:${port}/auth/*`);
-          logger.info(
-            `  - OAuth discovery: http://localhost:${port}/.well-known/oauth-authorization-server`
-          );
+          logStartup('localhost');
         });
+      }
+
+      // Clean shutdown for managed session refresh loop
+      if (this.managedSession) {
+        const shutdown = () => this.managedSession!.stopRefreshLoop();
+        process.on('SIGTERM', shutdown);
+        process.on('SIGINT', shutdown);
       }
     } else {
       const transport = new StdioServerTransport();
