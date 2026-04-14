@@ -54,7 +54,10 @@ export class ManagedSessionManager {
       options.sessionStorePath ||
       process.env.MS365_MCP_SESSION_STORE_PATH ||
       DEFAULT_SESSION_STORE_PATH;
-    this.scopes = options.scopes;
+    // offline_access is required for Microsoft to issue a refresh token
+    this.scopes = options.scopes.includes('offline_access')
+      ? options.scopes
+      : ['offline_access', ...options.scopes];
   }
 
   /**
@@ -171,7 +174,6 @@ export class ManagedSessionManager {
       response_type: 'code',
       redirect_uri: this.redirectUri,
       scope: this.scopes.join(' '),
-      // scope: 'offline_access .default',
       state: this.pendingState!,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
@@ -328,7 +330,7 @@ export class ManagedSessionManager {
    * Returns 503 if the session is not authenticated.
    */
   middleware(): (req: Request, res: Response, next: NextFunction) => void {
-    return (req: Request, res: Response, next: NextFunction) => {
+    return (_req: Request, res: Response, next: NextFunction) => {
       if (this.state !== 'authenticated' || !this.accessToken) {
         res.status(503).json({
           error: 'managed_session_not_authenticated',
