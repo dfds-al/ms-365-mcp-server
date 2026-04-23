@@ -27,6 +27,7 @@ interface ManagedSessionOptions {
   redirectUri: string;
   sessionStorePath?: string;
   scopes: string[];
+  sharedSecret: string;
 }
 
 function ensureParentDir(filePath: string): void {
@@ -46,6 +47,7 @@ export class ManagedSessionManager {
   private scopes: string[];
   private pendingCodeVerifier: string | null = null;
   private pendingState: string | null = null;
+  private sharedSecretBuffer: Buffer;
 
   constructor(options: ManagedSessionOptions) {
     this.secrets = options.secrets;
@@ -58,6 +60,7 @@ export class ManagedSessionManager {
     this.scopes = options.scopes.includes('offline_access')
       ? options.scopes
       : ['offline_access', ...options.scopes];
+    this.sharedSecretBuffer = Buffer.from(options.sharedSecret, 'utf8');
   }
 
   /**
@@ -330,7 +333,18 @@ export class ManagedSessionManager {
    * Returns 503 if the session is not authenticated.
    */
   middleware(): (req: Request, res: Response, next: NextFunction) => void {
-    return (_req: Request, res: Response, next: NextFunction) => {
+    return (req: Request, res: Response, next: NextFunction) => {
+      if (!this.verifySharedSecret(req)) {
+        res
+          .status(401)
+          .header('WWW-Authenticate', 'Bearer realm="ms-365-mcp", error="invalid_token"')
+          .json({
+            error: 'unauthorized',
+            message: 'Missing or invalid bearer token.',
+          });
+        return;
+      }
+
       if (this.state !== 'authenticated' || !this.accessToken) {
         res.status(503).json({
           error: 'managed_session_not_authenticated',
@@ -351,5 +365,15 @@ export class ManagedSessionManager {
         () => next()
       );
     };
+  }
+
+  private verifySharedSecret(req: Request): boolean {
+    const header = req.header('authorization');
+    if (!header) return false;
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    if (!match) return false;
+    const presented = Buffer.from(match[1].trim(), 'utf8');
+    if (presented.length !== this.sharedSecretBuffer.length) return false;
+    return crypto.timingSafeEqual(presented, this.sharedSecretBuffer);
   }
 }

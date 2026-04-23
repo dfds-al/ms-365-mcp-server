@@ -140,11 +140,22 @@ class MicrosoftGraphServer {
       const defaultRedirectUri = `http://localhost:${port}/callback`;
       const scopes = buildScopesFromEndpoints(this.options.orgMode, this.options.enabledTools);
 
+      const sharedSecret = (process.env.MS365_MCP_MANAGED_SESSION_SECRET || '').trim();
+      if (!sharedSecret) {
+        logger.error(
+          'Managed session mode requires MS365_MCP_MANAGED_SESSION_SECRET to be set to a non-empty value. ' +
+            'Clients must present this secret as `Authorization: Bearer <secret>` when calling /mcp. ' +
+            'Refusing to start an unauthenticated managed-session HTTP server.'
+        );
+        process.exit(1);
+      }
+
       this.managedSession = new ManagedSessionManager({
         secrets: this.secrets,
         redirectUri: this.options.redirectUri || defaultRedirectUri,
         sessionStorePath: this.options.sessionStorePath,
         scopes,
+        sharedSecret,
       });
 
       const restored = await this.managedSession.loadSession();
